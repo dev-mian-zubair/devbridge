@@ -1,10 +1,13 @@
 import express from 'express'
+import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import * as pty from 'node-pty'
 import { loadConfig } from './config.js'
+import { isMainModule } from './isMainModule.js'
+import { ensurePtyHelperExecutable } from './ptyHelper.js'
 import { createLoginSession } from './loginSession.js'
 import { createTurnSessions } from './turnSessions.js'
 import { createTurnEvents } from './turnEvents.js'
@@ -18,6 +21,7 @@ import { createSessionStreamHandler } from './ws/sessionStream.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const publicDir = path.join(__dirname, '..', 'public')
+const dotenvPath = path.join(__dirname, '..', '.env')
 
 // DNS rebinding lets an attacker-controlled domain resolve to 127.0.0.1, so
 // Origin and Host can be attacker-controlled *together* — comparing them to
@@ -140,7 +144,7 @@ export function createServer(config, spawnFn) {
   const loginSession = createLoginSession(spawnFn, {
     readinessTimeoutMs: config.readinessTimeoutMs,
     readinessSettleMs: config.readinessSettleMs,
-    claudeConfigDir: config.claudeConfigDir,
+    claudeStateFile: config.claudeStateFile,
   })
   const runner = createClaudeCliRunner()
   const turns = createChatTurns({ sessions: turnSessions, runner, timeoutMs: config.execTimeoutMs ?? 120000, events })
@@ -163,7 +167,10 @@ export function createServer(config, spawnFn) {
   return { app, httpServer, wss }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainModule(import.meta.url, process.argv[1])) {
+  // Variables already set in the environment win over the file's.
+  if (fs.existsSync(dotenvPath)) process.loadEnvFile(dotenvPath)
+  ensurePtyHelperExecutable()
   const config = loadConfig()
   const { httpServer } = createServer(config, pty.spawn)
   httpServer.listen(config.port, config.host)

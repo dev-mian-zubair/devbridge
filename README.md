@@ -1,7 +1,7 @@
 # DevBridge
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
+[![Node](https://img.shields.io/badge/node-%3E%3D20.12-brightgreen.svg)](package.json)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
 
 A local server that exposes the Claude Code CLI as an OpenAI-compatible API,
@@ -160,6 +160,11 @@ Framework notes:
 | 504 | Turn exceeded `EXEC_TIMEOUT_MS` |
 
 ## Configuration
+
+Set these in the environment, or copy [`.env.example`](.env.example) to
+`.env`, which `npm start` and Docker Compose both read. A variable set in the
+environment wins over `.env`; Compose always sets `HOST`, `PORT` and
+`CLAUDE_CONFIG_DIR` itself.
 
 | Variable | Default | Meaning |
 |---|---|---|

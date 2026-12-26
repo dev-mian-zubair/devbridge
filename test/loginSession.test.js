@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import os from 'node:os'
-import { createLoginSession } from '../src/loginSession.js'
+import fs from 'node:fs'
+import path from 'node:path'
+import { createLoginSession, writeFileAtomically } from '../src/loginSession.js'
 
 function fakePty() {
   const dataHandlers = []
@@ -35,6 +37,7 @@ function fakeFsFactory({ loginCwd = '/tmp/devbridge-login-test', initialConfig =
   let stored = JSON.stringify(initialConfig)
   return {
     mkdtempSync: vi.fn(() => loginCwd),
+    realpathSync: vi.fn((p) => p),
     chmodSync: vi.fn(),
     rmSync: vi.fn(),
     readFileSync: vi.fn(() => stored),
@@ -106,7 +109,7 @@ describe('createLoginSession', () => {
       const { spawnFn, ptys } = fakeSpawnFactory()
       const fakeFs = fakeFsFactory()
       const session = createLoginSession(spawnFn, {
-        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeConfigDir: '/data/.claude', ...fakeFs,
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
       })
       await startAndSignalReady(session, ptys)
       const loginCwd = fakeFs.mkdtempSync.mock.results[0].value
@@ -117,12 +120,30 @@ describe('createLoginSession', () => {
       expect(JSON.parse(lastWrite[1]).projects[loginCwd]).toBeUndefined()
     })
 
+    // Confirmed against the real CLI: it saves its state file once more
+    // while exiting, which puts back the entry dispose() just removed.
+    it('removes the trust entry again if the CLI writes it back while being killed', async () => {
+      vi.useFakeTimers()
+      const { spawnFn, ptys } = fakeSpawnFactory()
+      const fakeFs = fakeFsFactory()
+      const session = createLoginSession(spawnFn, {
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
+      })
+      const pty = await startAndSignalReady(session, ptys)
+      const loginCwd = fakeFs.mkdtempSync.mock.results[0].value
+
+      session.dispose()
+      fakeFs.writeFileSync('/data/.claude/.claude.json', JSON.stringify({ projects: { [loginCwd]: { hasTrustDialogAccepted: true } } }))
+      pty.emitExit()
+      expect(JSON.parse(fakeFs.readFileSync()).projects).toEqual({})
+    })
+
     it('removes the login directory and its trust entry when the PTY exits on its own', async () => {
       vi.useFakeTimers()
       const { spawnFn, ptys } = fakeSpawnFactory()
       const fakeFs = fakeFsFactory()
       const session = createLoginSession(spawnFn, {
-        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeConfigDir: '/data/.claude', ...fakeFs,
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
       })
       const pty = await startAndSignalReady(session, ptys)
       const loginCwd = fakeFs.mkdtempSync.mock.results[0].value
@@ -145,7 +166,7 @@ describe('createLoginSession', () => {
       const { spawnFn, ptys } = fakeSpawnFactory()
       const fakeFs = fakeFsFactory()
       const session = createLoginSession(spawnFn, {
-        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeConfigDir: '/data/.claude', ...fakeFs,
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
       })
       await startAndSignalReady(session, ptys)
 
@@ -156,13 +177,33 @@ describe('createLoginSession', () => {
       expect(JSON.parse(writtenContent).projects[loginCwd].hasTrustDialogAccepted).toBe(true)
     })
 
+    // Confirmed against the real CLI: macOS temp directories sit behind a
+    // symlink (/var -> /private/var) and the CLI looks trust up by the
+    // resolved path, so an entry under the unresolved one is ignored.
+    it('trusts, spawns in and cleans up the resolved path when the temp directory is behind a symlink', async () => {
+      vi.useFakeTimers()
+      const { spawnFn, ptys } = fakeSpawnFactory()
+      const fakeFs = fakeFsFactory({ loginCwd: '/var/tmp/devbridge-login-x' })
+      fakeFs.realpathSync = vi.fn((p) => `/private${p}`)
+      const session = createLoginSession(spawnFn, {
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
+      })
+      await startAndSignalReady(session, ptys)
+
+      const resolved = '/private/var/tmp/devbridge-login-x'
+      expect(Object.keys(JSON.parse(fakeFs.writeFileSync.mock.calls[0][1]).projects)).toEqual([resolved])
+      expect(spawnFn.mock.calls[0][2].cwd).toBe(resolved)
+      session.dispose()
+      expect(JSON.parse(fakeFs.writeFileSync.mock.calls.at(-1)[1]).projects).toEqual({})
+    })
+
     it('does not rewrite the config when the login cwd is already trusted', async () => {
       vi.useFakeTimers()
       const { spawnFn, ptys } = fakeSpawnFactory()
       const loginCwd = '/tmp/devbridge-login-shared'
       const fakeFs = fakeFsFactory({ loginCwd, initialConfig: { projects: { [loginCwd]: { hasTrustDialogAccepted: true } } } })
       const session = createLoginSession(spawnFn, {
-        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeConfigDir: '/data/.claude', ...fakeFs,
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
       })
       await startAndSignalReady(session, ptys)
       expect(fakeFs.writeFileSync).not.toHaveBeenCalled()
@@ -174,13 +215,13 @@ describe('createLoginSession', () => {
       const fakeFs = fakeFsFactory()
       fakeFs.readFileSync = vi.fn(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }) })
       const session = createLoginSession(spawnFn, {
-        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeConfigDir: '/data/.claude', ...fakeFs,
+        readinessTimeoutMs: 1000, readinessSettleMs: 10, claudeStateFile: '/data/.claude/.claude.json', ...fakeFs,
       })
       await expect(startAndSignalReady(session, ptys)).resolves.toBeTruthy()
       expect(fakeFs.writeFileSync).not.toHaveBeenCalled()
     })
 
-    it('still spawns without touching .claude.json when claudeConfigDir is not given', async () => {
+    it('still spawns without touching .claude.json when claudeStateFile is not given', async () => {
       vi.useFakeTimers()
       const { spawnFn, ptys } = fakeSpawnFactory()
       const fakeFs = fakeFsFactory()
@@ -353,5 +394,36 @@ describe('createLoginSession', () => {
 
     expect(() => pty.emitData('chunk')).not.toThrow()
     expect(healthy).toHaveBeenCalledWith('chunk')
+  })
+})
+
+// Outside Docker the state file is the user's live ~/.claude.json, which
+// other running Claude Code processes read at any moment.
+describe('writeFileAtomically', () => {
+  function tempDir() {
+    return fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-atomic-'))
+  }
+
+  it('replaces the content, keeps the file private, and leaves no temp file behind', () => {
+    const dir = tempDir()
+    const file = path.join(dir, '.claude.json')
+    fs.writeFileSync(file, 'old', { mode: 0o600 })
+    const before = fs.statSync(file).ino
+    writeFileAtomically(file, 'new')
+    expect(fs.readFileSync(file, 'utf8')).toBe('new')
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+    expect(fs.statSync(file).ino).not.toBe(before)
+    expect(fs.readdirSync(dir)).toEqual(['.claude.json'])
+  })
+
+  it('writes through a symlink instead of replacing it with a plain file', () => {
+    const dir = tempDir()
+    const target = path.join(dir, 'real.json')
+    const link = path.join(dir, '.claude.json')
+    fs.writeFileSync(target, 'old')
+    fs.symlinkSync(target, link)
+    writeFileAtomically(link, 'new')
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(fs.readFileSync(target, 'utf8')).toBe('new')
   })
 })

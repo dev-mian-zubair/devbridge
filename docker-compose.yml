@@ -8,6 +8,13 @@ services:
     env_file:
       - path: .env
         required: false
+    # These win over .env, whose values suit a local `npm start`: inside the
+    # container the server must bind every interface to be reachable, on the
+    # port published above, with its sign-in on the volume below.
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      CLAUDE_CONFIG_DIR: /data/.claude
     volumes:
       - claude-config:/data/.claude
 

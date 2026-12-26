@@ -3,7 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { mkdtempSync, writeFileSync } from 'node:fs'
-import { loadToolsConfig, buildToolsListResponse, isMainModule } from '../src/mcpStubServer.mjs'
+import { loadToolsConfig, buildToolsListResponse } from '../src/mcpStubServer.mjs'
+import { isMainModule } from '../src/isMainModule.js'
 
 describe('loadToolsConfig', () => {
   it('reads and parses the JSON file at the given path', () => {

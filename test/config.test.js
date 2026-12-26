@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest'
+import os from 'node:os'
+import path from 'node:path'
 import { loadConfig } from '../src/config.js'
 
 describe('loadConfig', () => {
@@ -7,7 +9,7 @@ describe('loadConfig', () => {
     expect(cfg).toEqual({
       port: 3000,
       host: '127.0.0.1',
-      claudeConfigDir: '/data/.claude',
+      claudeStateFile: path.join(os.homedir(), '.claude.json'),
       execTimeoutMs: 120000,
       readinessTimeoutMs: 5000,
       readinessSettleMs: 250,
@@ -24,7 +26,7 @@ describe('loadConfig', () => {
     expect(cfg).toEqual({
       port: 4000,
       host: '0.0.0.0',
-      claudeConfigDir: '/x',
+      claudeStateFile: '/x/.claude.json',
       execTimeoutMs: 5000,
       readinessTimeoutMs: 9000,
       readinessSettleMs: 400,

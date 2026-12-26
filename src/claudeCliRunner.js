@@ -148,6 +148,18 @@ function findEarliestStopIndex(text, stopSequences) {
   return earliest
 }
 
+// How many characters at the end of `text` could still turn out to be the
+// start of a stop sequence, once more text arrives.
+function possibleStopLength(text, stopSequences) {
+  let longest = 0
+  for (const seq of stopSequences) {
+    for (let length = Math.min(seq.length - 1, text.length); length > longest; length -= 1) {
+      if (text.endsWith(seq.slice(0, length))) longest = length
+    }
+  }
+  return longest
+}
+
 // Signals the whole process group the CLI's child process leads (spawned
 // with `detached: true` for exactly this reason), so a Bash/MCP subprocess
 // it fanned out to is killed too instead of being orphaned. Falls back to
@@ -240,6 +252,16 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
         // this turn never leaks into a later stop.
         let currentBlocks = new Map()
         let currentText = ''
+        // How much of currentText the client has been sent. Text that might
+        // be the start of a stop sequence is held back until it is known
+        // not to be: once streamed, it could not be taken back.
+        let sentLength = 0
+
+        function sendTextUpTo(end) {
+          if (settled || end <= sentLength) return
+          onDelta?.(currentText.slice(sentLength, end))
+          sentLength = end
+        }
 
         function handleLine(line) {
           let event
@@ -248,6 +270,12 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
           } catch {
             return
           }
+
+          // The current text can grow no further past any of these, so
+          // whatever is still held back was not a stop sequence.
+          const endsText = event.type === 'result' ||
+            (event.type === 'stream_event' && ['message_start', 'content_block_start', 'message_delta'].includes(event.event?.type) && event.event.content_block?.type !== 'text')
+          if (endsText) sendTextUpTo(currentText.length)
 
           if (event.type === 'stream_event' && event.event?.type === 'message_start') {
             capturedModel = event.event.message?.model ?? capturedModel
@@ -258,6 +286,7 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
             capturedUsage = event.event.message?.usage ?? capturedUsage
             currentBlocks = new Map()
             currentText = ''
+            sentLength = 0
             return
           }
 
@@ -302,17 +331,13 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
             event.event?.type === 'content_block_delta' &&
             event.event.delta?.type === 'text_delta'
           ) {
-            const fragment = event.event.delta.text
-            const previousLength = currentText.length
-            currentText += fragment
+            currentText += event.event.delta.text
 
             const stopIndex = findEarliestStopIndex(currentText, stopSequences)
             if (stopIndex !== -1) {
-              const truncated = currentText.slice(0, stopIndex)
-              const visiblePart = truncated.length > previousLength ? truncated.slice(previousLength) : ''
-              if (visiblePart) onDelta?.(visiblePart)
+              sendTextUpTo(stopIndex)
               settleResolve({
-                text: truncated,
+                text: currentText.slice(0, stopIndex),
                 usage: capturedUsage,
                 totalCostUsd: null,
                 claudeSessionId: null,
@@ -325,7 +350,7 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
               return
             }
 
-            onDelta?.(fragment)
+            sendTextUpTo(currentText.length - possibleStopLength(currentText, stopSequences))
             return
           }
 

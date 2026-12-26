@@ -371,22 +371,20 @@ function invalid(message, param = null) {
 // Each route only translates its own wire format to and from this; request
 // validation, the one-turn-per-session lock, timeouts, error classification
 // and dashboard bookkeeping all live here so the endpoints cannot drift.
-export function createChatTurns({ sessions, runner, timeoutMs, events, maxAnonymousSessions = 50 }) {
+export function createChatTurns({ sessions, runner, timeoutMs, events, maxAnonymousSessions = 50, maxNamedSessions = 50 }) {
   const busySessions = new Set()
-  const anonymousSessionIds = []
+  // Least recently used first. A session record only feeds the dashboard,
+  // but holds its latest conversation text, so neither kind may pile up.
+  const anonymousSessionIds = new Set()
+  const namedSessionIds = new Set()
   let latestRateLimit = null
 
-  function pruneAnonymousSessions() {
-    let excess = anonymousSessionIds.length - maxAnonymousSessions
-    for (let i = 0; i < anonymousSessionIds.length && excess > 0;) {
-      const candidate = anonymousSessionIds[i]
-      if (busySessions.has(candidate)) {
-        i += 1
-        continue
-      }
-      anonymousSessionIds.splice(i, 1)
-      sessions.remove?.(candidate)
-      excess -= 1
+  function pruneSessions(ids, max) {
+    for (const id of ids) {
+      if (ids.size <= max) return
+      if (busySessions.has(id)) continue
+      ids.delete(id)
+      sessions.remove?.(id)
     }
   }
 
@@ -415,7 +413,9 @@ export function createChatTurns({ sessions, runner, timeoutMs, events, maxAnonym
       return { failure: { status: 503, message: 'a turn is already in progress for this session', type: 'session_busy', code: null, param: null, retryAfter: 1 } }
     }
     busySessions.add(sessionId)
-    if (anonymous) anonymousSessionIds.push(sessionId)
+    const recentIds = anonymous ? anonymousSessionIds : namedSessionIds
+    recentIds.delete(sessionId)
+    recentIds.add(sessionId)
 
     const { model } = body
     const { content, images, systemPrompt, extraInstruction, maxOutputTokens, effort, jsonSchema, jsonObject, tools, requireToolUse, forcedToolName, stopSequences } = validation
@@ -467,7 +467,8 @@ export function createChatTurns({ sessions, runner, timeoutMs, events, maxAnonym
       // still-exiting process for the same session.
       rawPromise.catch(() => {}).finally(() => {
         busySessions.delete(sessionId)
-        pruneAnonymousSessions()
+        pruneSessions(anonymousSessionIds, maxAnonymousSessions)
+        pruneSessions(namedSessionIds, maxNamedSessions)
       })
       res?.on('close', kill)
 

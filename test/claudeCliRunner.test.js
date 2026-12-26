@@ -766,12 +766,58 @@ describe('createClaudeCliRunner', () => {
     const outcome = await promise
 
     expect(outcome.text).toBe('Hello ')
-    // Documented, accepted limitation: the "ST" fragment was already flushed
-    // via onDelta before the match completed in the next chunk — a
-    // streaming client sees it, even though the final (non-streaming)
-    // outcome.text is correctly truncated.
-    expect(onDelta.mock.calls[0]).toEqual(['Hello ST'])
-    expect(onDelta).toHaveBeenCalledTimes(1)
+    expect(onDelta.mock.calls.map(([t]) => t).join('')).toBe('Hello ')
+  })
+
+  describe('streamed text while a stop sequence is set', () => {
+    function start(stopSequences = ['STOP']) {
+      const child = fakeChild()
+      const streamed = []
+      const { promise } = createClaudeCliRunner(vi.fn(() => child)).runTurn({
+        content: 'hi', projectPath: '/app/workspace/proj', stopSequences,
+        onDelta: (text) => streamed.push(text),
+        onToolCallDelta: ({ name }) => { if (name) streamed.push(`<${name}>`) },
+      })
+      return { promise, streamed, emit: (...lines) => child.stdout.emit('data', lines.join('')) }
+    }
+
+    it('sends text on once it turns out not to be a stop sequence', async () => {
+      const { promise, streamed, emit } = start()
+      emit(deltaLine('Hello ST'))
+      expect(streamed.join('')).toBe('Hello ')
+      emit(deltaLine('AR'))
+      expect(streamed.join('')).toBe('Hello STAR')
+      emit(resultLine({ result: 'Hello STAR' }))
+      await promise
+      expect(streamed.join('')).toBe('Hello STAR')
+    })
+
+    it('sends a held-back ending when the answer finishes on it', async () => {
+      const { promise, streamed, emit } = start()
+      emit(deltaLine('Hello ST'), resultLine({ result: 'Hello ST' }))
+      await promise
+      expect(streamed.join('')).toBe('Hello ST')
+    })
+
+    it('sends held-back text before a tool call that follows it', async () => {
+      const { promise, streamed, emit } = start()
+      emit(deltaLine('Checking ST'), toolUseStartLine(1, 'toolu_1', 'mcp__client-tools__get_weather'), toolUseMessageDeltaLine({}))
+      await promise
+      expect(streamed.join('')).toBe('Checking ST<get_weather>')
+    })
+
+    it('sends nothing more after the stop, even when later output arrives in the same chunk', async () => {
+      const { promise, streamed, emit } = start()
+      emit(deltaLine('Hello STOP'), deltaLine(' world ST'), resultLine({ result: 'x' }))
+      await promise
+      expect(streamed.join('')).toBe('Hello ')
+    })
+
+    it('does not delay text that cannot begin a stop sequence', () => {
+      const { streamed, emit } = start(['STOP', '\n\n'])
+      emit(deltaLine('one '), deltaLine('two'))
+      expect(streamed).toEqual(['one ', 'two'])
+    })
   })
 
   it('resolves at the earliest-matching stop sequence when multiple are given', async () => {

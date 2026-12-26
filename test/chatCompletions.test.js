@@ -249,6 +249,40 @@ describe('POST /v1/chat/completions', () => {
       expect(removed).toHaveLength(2)
     })
 
+    describe('named sessions are bounded too', () => {
+      function boundedApp(maxNamedSessions) {
+        const runner = fakeRunner()
+        const events = createTurnEvents()
+        const sessions = createTurnSessions(() => ({ isDirectory: () => true }), events)
+        const app = express()
+        app.use(express.json())
+        app.use(createChatCompletionsRouter({ sessions, runner, timeoutMs: 1000, events, turns: createChatTurns({ sessions, runner, timeoutMs: 1000, events, maxNamedSessions }) }))
+        let started = 0
+        const begin = async (id) => {
+          const response = request(app).post('/v1/chat/completions').set('X-Session-Id', id).send({ messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+          await waitForPending(runner, ++started)
+          const turn = runner.pending[started - 1]
+          return async () => { turn.resolve(outcome()); await response; await flushMicrotasks() }
+        }
+        return { begin, ids: () => sessions.list().map((s) => s.sessionId).sort() }
+      }
+
+      it('forgets the least recently used one past the limit', async () => {
+        const { begin, ids } = boundedApp(2)
+        for (const id of ['a', 'b', 'a', 'c']) await (await begin(id))()
+        expect(ids()).toEqual(['a', 'c'])
+      })
+
+      it('never forgets one whose turn is still running', async () => {
+        const { begin, ids } = boundedApp(1)
+        const finishA = await begin('a')
+        await (await begin('b'))()
+        expect(ids()).toEqual(['a'])
+        await finishA()
+        expect(ids()).toEqual(['a'])
+      })
+    })
+
     it('defaults projectPath to a fixed temp directory when sessionId is given but projectPath is omitted entirely', async () => {
       const runner = fakeRunner()
       const { app } = appWith(runner)

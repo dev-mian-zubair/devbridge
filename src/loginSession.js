@@ -47,6 +47,22 @@ function waitForReadiness(pty, { timeoutMs, settleMs }) {
   })
 }
 
+// Outside Docker the state file is the user's live ~/.claude.json, which
+// other running Claude Code processes may read at any moment. Writing a
+// sibling file and renaming it over the original means they see the old
+// content or the new, never a half-written file.
+export function writeFileAtomically(file, content) {
+  const target = fs.realpathSync(file)
+  const temp = `${target}.devbridge-${process.pid}`
+  try {
+    fs.writeFileSync(temp, content, { mode: fs.statSync(target).mode & 0o777 })
+    fs.renameSync(temp, target)
+  } catch (err) {
+    fs.rmSync(temp, { force: true })
+    throw err
+  }
+}
+
 // --dangerously-skip-permissions would otherwise be the obvious way to
 // bypass this, but the CLI refuses it outright when running as root — and
 // this container always does. Writing hasTrustDialogAccepted directly is
@@ -55,13 +71,12 @@ function waitForReadiness(pty, { timeoutMs, settleMs }) {
 // session ever runs in. Best-effort: a container that has never
 // authenticated yet has no .claude.json to update, and that's fine — it's
 // not this function's job to create one.
-function ensureCwdTrusted(claudeConfigDir, cwd, { readFileSync, writeFileSync }) {
-  if (!claudeConfigDir) return
-  const configPath = path.join(claudeConfigDir, '.claude.json')
+function ensureCwdTrusted(claudeStateFile, cwd, { readFileSync, writeFileSync }) {
+  if (!claudeStateFile) return
 
   let config
   try {
-    config = JSON.parse(readFileSync(configPath, 'utf8'))
+    config = JSON.parse(readFileSync(claudeStateFile, 'utf8'))
   } catch {
     return
   }
@@ -71,7 +86,7 @@ function ensureCwdTrusted(claudeConfigDir, cwd, { readFileSync, writeFileSync })
   config.projects[cwd] = { ...config.projects[cwd], hasTrustDialogAccepted: true }
 
   try {
-    writeFileSync(configPath, JSON.stringify(config, null, 2))
+    writeFileSync(claudeStateFile, JSON.stringify(config, null, 2))
   } catch {
     // Best-effort — if this fails, /login will hit the trust dialog and
     // time out at the readiness check instead of hanging indefinitely.
@@ -82,13 +97,12 @@ function ensureCwdTrusted(claudeConfigDir, cwd, { readFileSync, writeFileSync })
 // down: a trust entry for a directory that no longer exists is pure
 // clutter (and, if that random path were ever reused, stale permission —
 // so it's removed outright rather than left behind).
-function removeCwdTrust(claudeConfigDir, cwd, { readFileSync, writeFileSync }) {
-  if (!claudeConfigDir) return
-  const configPath = path.join(claudeConfigDir, '.claude.json')
+function removeCwdTrust(claudeStateFile, cwd, { readFileSync, writeFileSync }) {
+  if (!claudeStateFile) return
 
   let config
   try {
-    config = JSON.parse(readFileSync(configPath, 'utf8'))
+    config = JSON.parse(readFileSync(claudeStateFile, 'utf8'))
   } catch {
     return
   }
@@ -96,7 +110,7 @@ function removeCwdTrust(claudeConfigDir, cwd, { readFileSync, writeFileSync }) {
   delete config.projects[cwd]
 
   try {
-    writeFileSync(configPath, JSON.stringify(config, null, 2))
+    writeFileSync(claudeStateFile, JSON.stringify(config, null, 2))
   } catch {
     // Best-effort cleanup — a leftover entry for a now-deleted directory
     // is inert, never a directory anything will run in again.
@@ -110,10 +124,11 @@ export function createLoginSession(
     readinessSettleMs = 250,
     gcTimeoutMs = 5 * 60 * 1000,
     disconnectGraceMs = 15 * 1000,
-    claudeConfigDir,
+    claudeStateFile,
     readFileSync = fs.readFileSync,
-    writeFileSync = fs.writeFileSync,
+    writeFileSync = writeFileAtomically,
     mkdtempSync = fs.mkdtempSync,
+    realpathSync = fs.realpathSync,
     chmodSync = fs.chmodSync,
     rmSync = fs.rmSync,
   } = {}
@@ -123,7 +138,7 @@ export function createLoginSession(
   function cleanup(current) {
     clearTimeout(current.gcTimer)
     clearTimeout(current.graceTimer)
-    removeCwdTrust(claudeConfigDir, current.loginCwd, { readFileSync, writeFileSync })
+    removeCwdTrust(claudeStateFile, current.loginCwd, { readFileSync, writeFileSync })
     try {
       rmSync(current.loginCwd, { recursive: true, force: true })
     } catch {
@@ -163,9 +178,11 @@ export function createLoginSession(
       // os.tmpdir() itself, which is shared and world-writable, so
       // pre-trusting it would let anything else that can write there plant
       // a .claude/.mcp.json the login PTY would then load.
-      const loginCwd = mkdtempSync(path.join(os.tmpdir(), 'devbridge-login-'))
+      // Resolved, because the CLI looks trust up by real path and macOS
+      // temp directories sit behind a symlink (/var -> /private/var).
+      const loginCwd = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'devbridge-login-')))
       chmodSync(loginCwd, 0o700)
-      ensureCwdTrusted(claudeConfigDir, loginCwd, { readFileSync, writeFileSync })
+      ensureCwdTrusted(claudeStateFile, loginCwd, { readFileSync, writeFileSync })
       const pty = spawnFn('claude', [], {
         name: 'xterm-256color',
         cols: 120,
@@ -181,6 +198,10 @@ export function createLoginSession(
         if (active === current) {
           active = null
           cleanup(current)
+        } else {
+          // Already disposed, but the CLI saves its state file once more
+          // while exiting, putting the removed trust entry back.
+          removeCwdTrust(claudeStateFile, loginCwd, { readFileSync, writeFileSync })
         }
       })
       pty.onData((chunk) => {
